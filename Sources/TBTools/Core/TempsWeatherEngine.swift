@@ -37,6 +37,13 @@ struct TempsXemaInfo: Equatable {
     let temperatureC: Double?
 }
 
+struct TempsQuickPreview: Equatable {
+    let temperature: Double
+    let weatherCode: Int
+    let isDay: Bool
+    let fetchedAt: Date
+}
+
 struct TempsSnapshot: Equatable {
     let cityName: String
     let fetchedAt: Date
@@ -162,6 +169,8 @@ final class TempsWeatherEngine {
     private let session: URLSession
     private var memoryStations: [XemaStation]?
     private let stationCacheURL: URL
+    private var quickPreviewCache: [String: TempsQuickPreview] = [:]
+    private let quickPreviewTTLSeconds: TimeInterval = 600
 
     private init() {
         let cfg = URLSessionConfiguration.default
@@ -234,6 +243,65 @@ final class TempsWeatherEngine {
                 latitude: lat,
                 longitude: lon
             )
+        }
+    }
+
+    // MARK: - Batch Quick Previews (for Location Picker Strip)
+
+    func cachedQuickPreview(for key: String) -> TempsQuickPreview? {
+        guard let item = quickPreviewCache[key] else { return nil }
+        if Date().timeIntervalSince(item.fetchedAt) > quickPreviewTTLSeconds {
+            return nil
+        }
+        return item
+    }
+
+    func fetchQuickPreviews(
+        for targets: [(key: String, latitude: Double, longitude: Double)]
+    ) async -> [String: TempsQuickPreview] {
+        guard !targets.isEmpty else { return [:] }
+
+        let lats = targets.map { String(format: "%.4f", $0.latitude) }.joined(separator: ",")
+        let lons = targets.map { String(format: "%.4f", $0.longitude) }.joined(separator: ",")
+
+        var comps = URLComponents(string: forecastBaseURL)!
+        comps.queryItems = [
+            URLQueryItem(name: "latitude", value: lats),
+            URLQueryItem(name: "longitude", value: lons),
+            URLQueryItem(name: "current", value: "temperature_2m,weather_code,is_day"),
+            URLQueryItem(name: "timezone", value: "auto"),
+            URLQueryItem(name: "timeformat", value: "unixtime")
+        ]
+        guard let url = comps.url else { return [:] }
+
+        do {
+            let (data, response) = try await session.data(from: url)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return [:] }
+            let raw = try JSONSerialization.jsonObject(with: data)
+            let objects: [[String: Any]]
+            if let arr = raw as? [[String: Any]] {
+                objects = arr
+            } else if let dict = raw as? [String: Any] {
+                objects = [dict]
+            } else {
+                return [:]
+            }
+
+            let now = Date()
+            var updated: [String: TempsQuickPreview] = [:]
+            for (idx, obj) in objects.enumerated() where idx < targets.count {
+                guard let cur = obj["current"] as? [String: Any],
+                      let temp = (cur["temperature_2m"] as? NSNumber)?.doubleValue else { continue }
+                let code = (cur["weather_code"] as? NSNumber)?.intValue ?? 0
+                let isDay = ((cur["is_day"] as? NSNumber)?.intValue ?? 1) == 1
+                let preview = TempsQuickPreview(temperature: temp, weatherCode: code, isDay: isDay, fetchedAt: now)
+                let key = targets[idx].key
+                updated[key] = preview
+                quickPreviewCache[key] = preview
+            }
+            return updated
+        } catch {
+            return [:]
         }
     }
 

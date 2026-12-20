@@ -412,31 +412,43 @@ struct PreferencesView: View {
             }
 
             Section("Afegir ciutat") {
-                HStack(spacing: 8) {
-                    TextField("", text: $weatherSearch.query, prompt: Text("p. ex. Sabadell, Girona, Andorra…"))
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundColor(.secondary)
+                        .font(.system(size: 12, weight: .medium))
+
+                    TextField("", text: $weatherSearch.query, prompt: Text("Cerca una ciutat (p. ex. Girona, Andorra…)"))
                         .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(.plain)
                         .onSubmit {
                             weatherSearch.searchNow()
                         }
-                    Button {
-                        weatherSearch.searchNow()
-                    } label: {
-                        Text("Cercar")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(weatherSearch.isSearching)
-                }
 
-                if weatherSearch.isSearching {
-                    HStack(spacing: 6) {
+                    if weatherSearch.isSearching {
                         ProgressView()
                             .controlSize(.small)
-                        Text("Cercant…")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                    } else if !weatherSearch.query.isEmpty {
+                        Button {
+                            weatherSearch.clear()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
                     }
-                } else if let msg = weatherSearch.statusMessage {
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color(nsColor: .textBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+                )
+
+                if let msg = weatherSearch.statusMessage, !weatherSearch.isSearching {
                     Text(msg)
                         .font(.caption)
                         .foregroundColor(.secondary)
@@ -454,14 +466,20 @@ struct PreferencesView: View {
                             }
                         }
                         Spacer()
-                        Button("+ Afegir") {
+                        Button {
                             store.addWeatherLocation(city)
                             weatherSearch.clear()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "plus.circle.fill")
+                                Text("Afegir")
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.accentColor)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .buttonStyle(.plain)
                     }
-                    .padding(.vertical, 1)
+                    .padding(.vertical, 2)
                 }
             }
 

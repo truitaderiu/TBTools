@@ -148,6 +148,10 @@ final class WeatherWidget: NSObject, TouchBarWidget {
                 }
                 return nil
             },
+            currentLocationProvider: { [weak self] in
+                guard let self = self, self.permissionsManager?.locationAuthorized == true else { return nil }
+                return self.permissionsManager?.currentLocation?.coordinate
+            },
             onRefresh: { [weak self] completion in
                 self?.refreshNow(force: true, completion: completion)
             },
@@ -239,11 +243,14 @@ private final class WeatherDetailSession: NSObject, TouchBarDetailSession {
     private let cityNameFallback: String
     private let configStore: ConfigStore
     private let currentPlaceNameProvider: () -> String?
+    private let currentLocationProvider: () -> CLLocationCoordinate2D?
     private let onRefresh: (@escaping (TempsSnapshot?) -> Void) -> Void
     private let onSelectLocation: (String?, @escaping (TempsSnapshot?) -> Void) -> Void
 
     private var mode: DisplayMode = .hourly
     private var locationChoices: [String?] = []
+    private var isLoadingPreviews = false
+    private var isStopped = false
 
     private let summaryID = NSTouchBarItem.Identifier("com.sage.tbtools.detail.weather.summary")
     private let middleID = NSTouchBarItem.Identifier("com.sage.tbtools.detail.weather.hourly")
@@ -266,6 +273,7 @@ private final class WeatherDetailSession: NSObject, TouchBarDetailSession {
         cityNameFallback: String,
         configStore: ConfigStore,
         currentPlaceNameProvider: @escaping () -> String?,
+        currentLocationProvider: @escaping () -> CLLocationCoordinate2D?,
         onRefresh: @escaping (@escaping (TempsSnapshot?) -> Void) -> Void,
         onSelectLocation: @escaping (String?, @escaping (TempsSnapshot?) -> Void) -> Void
     ) {
@@ -273,6 +281,7 @@ private final class WeatherDetailSession: NSObject, TouchBarDetailSession {
         self.cityNameFallback = cityNameFallback
         self.configStore = configStore
         self.currentPlaceNameProvider = currentPlaceNameProvider
+        self.currentLocationProvider = currentLocationProvider
         self.onRefresh = onRefresh
         self.onSelectLocation = onSelectLocation
         super.init()
@@ -403,13 +412,16 @@ private final class WeatherDetailSession: NSObject, TouchBarDetailSession {
     }
 
     func start() {
+        isStopped = false
         render()
         if snapshot == nil {
             refreshTapped()
         }
     }
 
-    func stop() {}
+    func stop() {
+        isStopped = true
+    }
 
     func refreshPlaceName() {
         if mode == .locations {
@@ -552,27 +564,33 @@ private final class WeatherDetailSession: NSObject, TouchBarDetailSession {
         let opts = configStore.config.weather
         locationChoices.removeAll()
 
-        let selectedFill = NSColor(calibratedRed: 0.04, green: 0.44, blue: 0.92, alpha: 1.0)
-        let selectedBorder = NSColor(calibratedRed: 0.35, green: 0.68, blue: 1.0, alpha: 0.55)
+        // Determine active location ID so we exclude it from the picker list
+        let activeID: String?
+        if let sel = opts.selectedLocationID, opts.savedLocations.contains(where: { $0.id == sel }) {
+            activeID = sel
+        } else if opts.useCurrentLocation {
+            activeID = nil
+        } else {
+            activeID = opts.savedLocations.first?.id
+        }
 
-        func addChoice(id: String?, primaryTitle: String, secondarySubtitle: String?, isGPS: Bool) {
+        var missingTargets: [(key: String, latitude: Double, longitude: Double)] = []
+
+        func addChoice(id: String?, cacheKey: String, primaryTitle: String, secondarySubtitle: String?, isGPS: Bool, lat: Double?, lon: Double?) {
             let tag = locationChoices.count
             locationChoices.append(id)
 
-            let isSelected = (opts.selectedLocationID == id)
-                || (opts.selectedLocationID == nil && !opts.useCurrentLocation && id == opts.savedLocations.first?.id)
+            let preview = TempsWeatherEngine.shared.cachedQuickPreview(for: cacheKey)
+            if preview == nil, let lat = lat, let lon = lon {
+                missingTargets.append((cacheKey, lat, lon))
+            }
 
             let pill = TBPillContainerView(
-                backgroundColor: isSelected ? selectedFill : TBStyle.pillBackground,
+                backgroundColor: TBStyle.pillBackground,
                 cornerRadius: TBStyle.pillCornerRadius
             )
             pill.identifier = NSUserInterfaceItemIdentifier("\(tag)")
-            if isSelected {
-                pill.layer?.borderWidth = 1.0
-                pill.layer?.borderColor = selectedBorder.cgColor
-            } else {
-                pill.layer?.borderWidth = 0
-            }
+            pill.layer?.masksToBounds = true
 
             let row = NSStackView()
             row.orientation = .horizontal
@@ -581,14 +599,13 @@ private final class WeatherDetailSession: NSObject, TouchBarDetailSession {
             row.translatesAutoresizingMaskIntoConstraints = false
 
             if isGPS {
-                let iconColor: NSColor = isSelected ? .white : TBStyle.accentBlue
                 let icon = NSImageView(
-                    image: TBStyle.symbolImage("location.fill", pointSize: 11, weight: .semibold, color: iconColor) ?? NSImage()
+                    image: TBStyle.symbolImage("location.fill", pointSize: 10.5, weight: .semibold, color: TBStyle.accentBlue) ?? NSImage()
                 )
                 icon.translatesAutoresizingMaskIntoConstraints = false
                 NSLayoutConstraint.activate([
-                    icon.widthAnchor.constraint(equalToConstant: 13),
-                    icon.heightAnchor.constraint(equalToConstant: 13)
+                    icon.widthAnchor.constraint(equalToConstant: 12),
+                    icon.heightAnchor.constraint(equalToConstant: 12)
                 ])
                 row.addArrangedSubview(icon)
             }
@@ -603,7 +620,7 @@ private final class WeatherDetailSession: NSObject, TouchBarDetailSession {
                 let bottom = TBStyle.makeLabel(
                     subtitle,
                     font: NSFont.systemFont(ofSize: 7.5, weight: .medium),
-                    color: isSelected ? NSColor(white: 1.0, alpha: 0.80) : TBStyle.secondaryText,
+                    color: TBStyle.secondaryText,
                     alignment: .left
                 )
                 let vStack = NSStackView(views: [top, bottom])
@@ -615,19 +632,42 @@ private final class WeatherDetailSession: NSObject, TouchBarDetailSession {
             } else {
                 let titleLabel = TBStyle.makeLabel(
                     primaryTitle,
-                    font: NSFont.systemFont(ofSize: 11, weight: isSelected ? .semibold : .medium),
+                    font: NSFont.systemFont(ofSize: 11, weight: .medium),
                     color: .white,
-                    alignment: .center
+                    alignment: .left
                 )
                 row.addArrangedSubview(titleLabel)
             }
 
+            if let preview = preview {
+                let wIcon = NSImageView(
+                    image: TBStyle.symbolImage(
+                        TempsWMOHelper.symbolName(for: preview.weatherCode, isDay: preview.isDay),
+                        pointSize: 9.5,
+                        color: TempsWMOHelper.symbolColor(for: preview.weatherCode, isDay: preview.isDay)
+                    ) ?? NSImage()
+                )
+                wIcon.translatesAutoresizingMaskIntoConstraints = false
+                wIcon.widthAnchor.constraint(equalToConstant: 12).isActive = true
+
+                let tempLbl = TBStyle.makeLabel(
+                    String(format: "%.0f°", preview.temperature),
+                    font: TBStyle.monoFont(size: 10, weight: .semibold),
+                    color: NSColor(white: 0.88, alpha: 1.0),
+                    alignment: .right
+                )
+                let tempGroup = NSStackView(views: [wIcon, tempLbl])
+                tempGroup.orientation = .horizontal
+                tempGroup.spacing = 2
+                tempGroup.alignment = .centerY
+                tempGroup.translatesAutoresizingMaskIntoConstraints = false
+                row.addArrangedSubview(tempGroup)
+            }
+
             pill.addSubview(row)
-            let leadPad: CGFloat = isGPS ? 10 : 11
-            let trailPad: CGFloat = isGPS ? 11 : 11
             NSLayoutConstraint.activate([
-                row.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: leadPad),
-                row.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -trailPad),
+                row.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: 10),
+                row.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -10),
                 row.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
                 pill.heightAnchor.constraint(equalToConstant: TBStyle.barHeight)
             ])
@@ -638,16 +678,64 @@ private final class WeatherDetailSession: NSObject, TouchBarDetailSession {
             stack.addArrangedSubview(pill)
         }
 
-        if opts.useCurrentLocation {
+        if opts.useCurrentLocation && activeID != nil {
+            let coord = currentLocationProvider()
             if let placeName = currentPlaceNameProvider(), !placeName.isEmpty {
-                addChoice(id: nil, primaryTitle: placeName, secondarySubtitle: "Ubicació actual", isGPS: true)
+                addChoice(
+                    id: nil,
+                    cacheKey: "__current__",
+                    primaryTitle: placeName,
+                    secondarySubtitle: "Ubicació actual",
+                    isGPS: true,
+                    lat: coord?.latitude,
+                    lon: coord?.longitude
+                )
             } else {
-                addChoice(id: nil, primaryTitle: "Ubicació actual", secondarySubtitle: nil, isGPS: true)
+                addChoice(
+                    id: nil,
+                    cacheKey: "__current__",
+                    primaryTitle: "Ubicació actual",
+                    secondarySubtitle: nil,
+                    isGPS: true,
+                    lat: coord?.latitude,
+                    lon: coord?.longitude
+                )
             }
         }
 
-        for loc in opts.savedLocations {
-            addChoice(id: loc.id, primaryTitle: loc.name, secondarySubtitle: nil, isGPS: false)
+        for loc in opts.savedLocations where loc.id != activeID {
+            addChoice(
+                id: loc.id,
+                cacheKey: loc.id,
+                primaryTitle: loc.name,
+                secondarySubtitle: nil,
+                isGPS: false,
+                lat: loc.latitude,
+                lon: loc.longitude
+            )
+        }
+
+        if locationChoices.isEmpty {
+            let empty = TBStyle.makeLabel(
+                "Afegeix més ciutats a TBTools",
+                font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
+                color: TBStyle.secondaryText
+            )
+            stack.addArrangedSubview(empty)
+        }
+
+        if !missingTargets.isEmpty && !isLoadingPreviews {
+            isLoadingPreviews = true
+            Task { [weak self] in
+                _ = await TempsWeatherEngine.shared.fetchQuickPreviews(for: missingTargets)
+                await MainActor.run {
+                    guard let self = self else { return }
+                    self.isLoadingPreviews = false
+                    if !self.isStopped && self.mode == .locations {
+                        self.render()
+                    }
+                }
+            }
         }
     }
 }

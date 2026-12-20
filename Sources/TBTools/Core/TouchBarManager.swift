@@ -371,21 +371,29 @@ final class TouchBarManager: NSObject, NSTouchBarDelegate, TouchBarDetailPresent
 
     private func makeBackItem() -> NSTouchBarItem {
         let item = NSCustomTouchBarItem(identifier: backIdentifier)
-        let btn = NSButton(
-            image: TBStyle.symbolImage("chevron.left", pointSize: 12, weight: .semibold, color: .white) ?? NSImage(),
-            target: self,
-            action: #selector(handleDetailBack)
+        let pill = TBPillContainerView(
+            backgroundColor: TBStyle.pillBackgroundActive,
+            cornerRadius: TBStyle.pillCornerRadius
         )
-        btn.isBordered = false
-        btn.wantsLayer = true
-        btn.layer?.backgroundColor = TBStyle.pillBackgroundActive.cgColor
-        btn.layer?.cornerRadius = TBStyle.pillCornerRadius
-        btn.translatesAutoresizingMaskIntoConstraints = false
+        pill.layer?.masksToBounds = true
+
+        let icon = NSImageView(
+            image: TBStyle.symbolImage("chevron.left", pointSize: 12, weight: .semibold, color: .white) ?? NSImage()
+        )
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        pill.addSubview(icon)
+
         NSLayoutConstraint.activate([
-            btn.widthAnchor.constraint(equalToConstant: 26),
-            btn.heightAnchor.constraint(equalToConstant: TBStyle.barHeight)
+            pill.widthAnchor.constraint(equalToConstant: 28),
+            pill.heightAnchor.constraint(equalToConstant: TBStyle.barHeight),
+            icon.centerXAnchor.constraint(equalTo: pill.centerXAnchor, constant: -0.5),
+            icon.centerYAnchor.constraint(equalTo: pill.centerYAnchor)
         ])
-        item.view = btn
+
+        let click = NSClickGestureRecognizer(target: self, action: #selector(handleDetailBack))
+        pill.addGestureRecognizer(click)
+
+        item.view = pill
         return item
     }
 
