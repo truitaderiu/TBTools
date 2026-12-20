@@ -200,7 +200,7 @@ final class TempsWeatherEngine {
         )
     }
 
-    func searchCities(query: String) async -> [TempsCityResult] {
+    func searchCities(query: String) async throws -> [TempsCityResult] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2 else { return [] }
 
@@ -211,31 +211,29 @@ final class TempsWeatherEngine {
             URLQueryItem(name: "language", value: "ca"),
             URLQueryItem(name: "format", value: "json")
         ]
-        guard let url = comps.url else { return [] }
+        guard let url = comps.url else { throw URLError(.badURL) }
 
-        do {
-            let (data, response) = try await session.data(from: url)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return [] }
-            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let results = json["results"] as? [[String: Any]] else {
-                return []
-            }
-            return results.compactMap { item in
-                guard let name = item["name"] as? String,
-                      let lat = (item["latitude"] as? NSNumber)?.doubleValue,
-                      let lon = (item["longitude"] as? NSNumber)?.doubleValue else { return nil }
-                let idStr = (item["id"] as? NSNumber).map { "om_\($0.intValue)" } ?? "\(lat)_\(lon)"
-                return TempsCityResult(
-                    id: idStr,
-                    name: name,
-                    admin1: item["admin1"] as? String,
-                    country: (item["country"] as? String) ?? "",
-                    latitude: lat,
-                    longitude: lon
-                )
-            }
-        } catch {
+        let (data, response) = try await session.data(from: url)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw URLError(.badServerResponse)
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let results = json["results"] as? [[String: Any]] else {
             return []
+        }
+        return results.compactMap { item in
+            guard let name = item["name"] as? String,
+                  let lat = (item["latitude"] as? NSNumber)?.doubleValue,
+                  let lon = (item["longitude"] as? NSNumber)?.doubleValue else { return nil }
+            let idStr = (item["id"] as? NSNumber).map { "om_\($0.intValue)" } ?? "\(lat)_\(lon)"
+            return TempsCityResult(
+                id: idStr,
+                name: name,
+                admin1: item["admin1"] as? String,
+                country: (item["country"] as? String) ?? "",
+                latitude: lat,
+                longitude: lon
+            )
         }
     }
 

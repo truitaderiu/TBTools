@@ -11,23 +11,80 @@ final class TouchBarUIState: ObservableObject {
 }
 
 final class WeatherSearchState: ObservableObject {
-    @Published var query: String = ""
+    @Published var query: String = "" {
+        didSet {
+            guard query != oldValue else { return }
+            scheduleDebouncedSearch()
+        }
+    }
     @Published var results: [TempsCityResult] = []
     @Published var isSearching: Bool = false
+    @Published var statusMessage: String? = nil
 
-    func search() {
+    private var debounceWorkItem: DispatchWorkItem?
+    private var activeSearchTask: Task<Void, Never>?
+
+    func clear() {
+        debounceWorkItem?.cancel()
+        activeSearchTask?.cancel()
+        query = ""
+        results = []
+        isSearching = false
+        statusMessage = nil
+    }
+
+    private func scheduleDebouncedSearch() {
+        debounceWorkItem?.cancel()
+        activeSearchTask?.cancel()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count < 2 {
+            results = []
+            isSearching = false
+            statusMessage = nil
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            self?.searchNow(showShortQueryHint: false)
+        }
+        debounceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    func searchNow(showShortQueryHint: Bool = true) {
+        debounceWorkItem?.cancel()
+        activeSearchTask?.cancel()
+
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2 else {
             results = []
+            isSearching = false
+            statusMessage = showShortQueryHint ? "Escriu almenys 2 lletres per cercar." : nil
             return
         }
+
         isSearching = true
-        Task { [weak self] in
-            let found = await TempsWeatherEngine.shared.searchCities(query: trimmed)
-            await MainActor.run {
-                guard let self = self else { return }
-                self.isSearching = false
-                self.results = found
+        statusMessage = nil
+
+        activeSearchTask = Task { [weak self] in
+            do {
+                let found = try await TempsWeatherEngine.shared.searchCities(query: trimmed)
+                if Task.isCancelled { return }
+                await MainActor.run {
+                    guard let self = self else { return }
+                    self.isSearching = false
+                    self.results = found
+                    self.statusMessage = found.isEmpty ? "No s'ha trobat cap ciutat per «\(trimmed)»." : nil
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                if Task.isCancelled { return }
+                await MainActor.run {
+                    guard let self = self else { return }
+                    self.isSearching = false
+                    self.results = []
+                    self.statusMessage = "Error cercant ciutats: \(error.localizedDescription)"
+                }
             }
         }
     }
@@ -273,123 +330,148 @@ struct PreferencesView: View {
                 .foregroundColor(.secondary)
 
         case .weather:
-            Toggle("Incloure «Ubicació actual» (GPS / Wi-Fi)", isOn: $store.config.weather.useCurrentLocation)
+            Section("Ubicacions desades") {
+                Toggle("Incloure «Ubicació actual» (GPS / Wi-Fi)", isOn: $store.config.weather.useCurrentLocation)
 
-            if store.config.weather.useCurrentLocation {
-                HStack {
-                    Button {
-                        store.selectWeatherLocation(nil)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: store.config.weather.selectedLocationID == nil ? "checkmark.circle.fill" : "circle")
-                                .foregroundColor(store.config.weather.selectedLocationID == nil ? .accentColor : .secondary)
-                            Image(systemName: "location.fill")
+                if store.config.weather.useCurrentLocation {
+                    HStack {
+                        Button {
+                            store.selectWeatherLocation(nil)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: store.config.weather.selectedLocationID == nil ? "checkmark.circle.fill" : "circle")
+                                    .foregroundColor(store.config.weather.selectedLocationID == nil ? .accentColor : .secondary)
+                                Image(systemName: "location.fill")
+                                    .foregroundColor(.accentColor)
+                                Text(permissions.currentPlaceName.map { "Ubicació actual (\($0))" } ?? "Ubicació actual")
+                                    .font(.body.weight(store.config.weather.selectedLocationID == nil ? .semibold : .regular))
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        Spacer()
+                        if store.config.weather.selectedLocationID == nil {
+                            Text("Activa")
+                                .font(.caption.weight(.semibold))
                                 .foregroundColor(.accentColor)
-                            Text(permissions.currentPlaceName.map { "Ubicació actual (\($0))" } ?? "Ubicació actual")
-                                .font(.body.weight(store.config.weather.selectedLocationID == nil ? .semibold : .regular))
                         }
                     }
-                    .buttonStyle(.plain)
-                    Spacer()
-                    if store.config.weather.selectedLocationID == nil {
-                        Text("Activa")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.accentColor)
+                }
+
+                ForEach(Array(store.config.weather.savedLocations.enumerated()), id: \.element.id) { index, loc in
+                    let isSelected = (store.config.weather.selectedLocationID == loc.id)
+                        || (store.config.weather.selectedLocationID == nil && !store.config.weather.useCurrentLocation && index == 0)
+                    HStack(spacing: 6) {
+                        Button {
+                            store.selectWeatherLocation(loc.id)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .foregroundColor(isSelected ? .accentColor : .secondary)
+                                VStack(alignment: .leading, spacing: 0) {
+                                    Text(loc.name)
+                                        .font(.body.weight(isSelected ? .semibold : .regular))
+                                    Text(String(format: "%.2f, %.2f", loc.latitude, loc.longitude))
+                                        .font(.caption2.monospaced())
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        HStack(spacing: 2) {
+                            Button {
+                                store.moveWeatherLocation(at: index, offset: -1)
+                            } label: {
+                                Image(systemName: "chevron.up")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(index == 0)
+
+                            Button {
+                                store.moveWeatherLocation(at: index, offset: 1)
+                            } label: {
+                                Image(systemName: "chevron.down")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(index == store.config.weather.savedLocations.count - 1)
+
+                            Button {
+                                store.removeWeatherLocation(id: loc.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .foregroundColor(.red)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(store.config.weather.savedLocations.count <= 1 && !store.config.weather.useCurrentLocation)
+                        }
                     }
+                    .padding(.vertical, 1)
                 }
             }
 
-            ForEach(Array(store.config.weather.savedLocations.enumerated()), id: \.element.id) { index, loc in
-                let isSelected = (store.config.weather.selectedLocationID == loc.id)
-                    || (store.config.weather.selectedLocationID == nil && !store.config.weather.useCurrentLocation && index == 0)
-                HStack(spacing: 6) {
+            Section("Afegir ciutat") {
+                HStack(spacing: 8) {
+                    TextField("", text: $weatherSearch.query, prompt: Text("p. ex. Sabadell, Girona, Andorra…"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit {
+                            weatherSearch.searchNow()
+                        }
                     Button {
-                        store.selectWeatherLocation(loc.id)
+                        weatherSearch.searchNow()
                     } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                .foregroundColor(isSelected ? .accentColor : .secondary)
-                            VStack(alignment: .leading, spacing: 0) {
-                                Text(loc.name)
-                                    .font(.body.weight(isSelected ? .semibold : .regular))
-                                Text(String(format: "%.2f, %.2f", loc.latitude, loc.longitude))
-                                    .font(.caption2.monospaced())
+                        Text("Cercar")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(weatherSearch.isSearching)
+                }
+
+                if weatherSearch.isSearching {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Cercant…")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                } else if let msg = weatherSearch.statusMessage {
+                    Text(msg)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
+                ForEach(weatherSearch.results) { city in
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(city.name)
+                                .font(.body.weight(.medium))
+                            if !city.subtitle.isEmpty {
+                                Text(city.subtitle)
+                                    .font(.caption)
                                     .foregroundColor(.secondary)
                             }
                         }
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer()
-
-                    HStack(spacing: 2) {
-                        Button {
-                            store.moveWeatherLocation(at: index, offset: -1)
-                        } label: {
-                            Image(systemName: "chevron.up")
+                        Spacer()
+                        Button("+ Afegir") {
+                            store.addWeatherLocation(city)
+                            weatherSearch.clear()
                         }
-                        .buttonStyle(.borderless)
-                        .disabled(index == 0)
-
-                        Button {
-                            store.moveWeatherLocation(at: index, offset: 1)
-                        } label: {
-                            Image(systemName: "chevron.down")
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(index == store.config.weather.savedLocations.count - 1)
-
-                        Button {
-                            store.removeWeatherLocation(id: loc.id)
-                        } label: {
-                            Image(systemName: "trash")
-                                .foregroundColor(.red)
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(store.config.weather.savedLocations.count <= 1 && !store.config.weather.useCurrentLocation)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
-                }
-                .padding(.vertical, 1)
-            }
-
-            HStack {
-                TextField("Afegir ciutat (p. ex. Sabadell, Girona…)", text: $weatherSearch.query)
-                    .onSubmit {
-                        weatherSearch.search()
-                    }
-                Button(weatherSearch.isSearching ? "Cercant…" : "Cercar") {
-                    weatherSearch.search()
-                }
-                .disabled(weatherSearch.isSearching)
-            }
-
-            if !weatherSearch.results.isEmpty {
-                ForEach(weatherSearch.results) { city in
-                    Button {
-                        store.addWeatherLocation(city)
-                        weatherSearch.results = []
-                        weatherSearch.query = ""
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading) {
-                                Text(city.name).font(.body.weight(.medium))
-                                if !city.subtitle.isEmpty {
-                                    Text(city.subtitle).font(.caption).foregroundColor(.secondary)
-                                }
-                            }
-                            Spacer()
-                            Text("+ Afegir").font(.caption.weight(.semibold)).foregroundColor(.accentColor)
-                        }
-                    }
-                    .buttonStyle(.plain)
+                    .padding(.vertical, 1)
                 }
             }
 
-            Toggle("Correcció en directe XEMA (Meteocat)", isOn: $store.config.weather.xemaOverrideEnabled)
-            Stepper("Actualització: cada \(store.config.weather.refreshMinutes) min", value: $store.config.weather.refreshMinutes, in: 5...60, step: 5)
-            Text("Dins del widget de Temps a la Touch Bar, toca el botó gran d'ubicació per alternar entre les hores i la llista d'ubicacions desades.")
-                .font(.caption)
-                .foregroundColor(.secondary)
+            Section("Motor Temps") {
+                Toggle("Correcció en directe XEMA (Meteocat)", isOn: $store.config.weather.xemaOverrideEnabled)
+                Stepper("Actualització: cada \(store.config.weather.refreshMinutes) min", value: $store.config.weather.refreshMinutes, in: 5...60, step: 5)
+                Text("Dins del widget de Temps a la Touch Bar, toca el botó gran d'ubicació per alternar entre les hores i la llista d'ubicacions desades.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
 
         case .battery:
             Toggle("Mostrar percentatge numèric", isOn: $store.config.battery.showPercentage)
